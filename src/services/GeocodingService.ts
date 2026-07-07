@@ -1,3 +1,5 @@
+import { fetchWithResilience } from './net';
+
 export interface GeocodeResult {
   place_id: number;
   licence: string;
@@ -18,7 +20,7 @@ export const searchAddress = async (query: string): Promise<GeocodeResult[]> => 
   const url = `https://nominatim.openstreetmap.org/search?format=json&q=${encodeURIComponent(query)}&limit=5`;
   
   try {
-    const response = await fetch(url, {
+    const response = await fetchWithResilience(url, {
       headers: {
         'Accept-Language': 'de,en;q=0.9',
       }
@@ -37,7 +39,7 @@ export const reverseGeocode = async (lat: number, lon: number): Promise<string> 
   const url = `https://nominatim.openstreetmap.org/reverse?format=json&lat=${lat}&lon=${lon}`;
   
   try {
-    const response = await fetch(url, {
+    const response = await fetchWithResilience(url, {
       headers: {
         'Accept-Language': 'de,en;q=0.9',
       }

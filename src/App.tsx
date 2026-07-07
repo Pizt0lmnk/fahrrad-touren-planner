@@ -1,8 +1,9 @@
 import React, { useState, useEffect } from 'react';
 import { Sidebar } from './components/Sidebar';
 import { MapPane } from './components/MapPane';
-import { calculateRoute } from './services/BRouterService';
+import { calculateRoute, BROUTER_ENDPOINTS, uploadCustomProfile, calculateRouteWithProfile } from './services/BRouterService';
 import type { RoutePreferences, RouteData, ElevationPoint } from './services/BRouterService';
+import { pLimit } from './services/net';
 import { 
   findLogicalStopsFromGeometry, 
   fetchOSRMRoute, 
@@ -135,17 +136,52 @@ export const App: React.FC = () => {
             endCoords
           ]);
 
-          // Fetch all segments in parallel
-          const segmentPromises = segmentCoordinatesList.map(coords => calculateRoute(coords, prefs));
+          // Upload custom profile once to a working endpoint
+          let endpoint = BROUTER_ENDPOINTS[0];
+          let profileId = '';
+          let lastUploadError: any = null;
+
+          for (const ep of BROUTER_ENDPOINTS) {
+            try {
+              profileId = await uploadCustomProfile(prefs, ep);
+              endpoint = ep;
+              break;
+            } catch (err) {
+              console.warn(`Profile upload failed on ${ep}:`, err);
+              lastUploadError = err;
+            }
+          }
+
+          if (!profileId) {
+            throw lastUploadError || new Error('All BRouter endpoints failed profile upload.');
+          }
+
+          // Fetch all segments up to 2 concurrently
+          const limit = pLimit(2);
+          const segmentPromises = segmentCoordinatesList.map(coords => 
+            limit(async () => {
+              try {
+                return await calculateRouteWithProfile(coords, profileId, endpoint);
+              } catch (err) {
+                console.error('Segment calculation failed:', err);
+                return null;
+              }
+            })
+          );
           const segmentResults = await Promise.all(segmentPromises);
 
           // Check if any segment failed
           const validSegments = segmentResults.filter((s): s is RouteData => s !== null);
-          if (validSegments.length === segmentResults.length) {
-            // Merge all segments into a single RouteData
+          if (validSegments.length > 0) {
+            // Merge all valid segments into a single RouteData
             const mergedRoute = mergeRouteSegments(validSegments);
             setRouteData(mergedRoute);
-            setRouteError(null);
+            
+            if (validSegments.length < segmentResults.length) {
+              setRouteError('Warnung: Einige Teilstrecken konnten nicht berechnet werden. Es wird eine unvollständige Route angezeigt.');
+            } else {
+              setRouteError(null);
+            }
           } else {
             setRouteData(null);
             setRouteError('Einige Teilstrecken konnten nicht berechnet werden. Bitte passe deine Wegpunkte an.');

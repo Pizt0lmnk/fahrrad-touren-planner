@@ -1,4 +1,6 @@
 import type { RouteData, ElevationPoint, SurfaceStat, WayTypeStat } from './BRouterService';
+import { fetchWithResilience } from './net';
+import { getNearbyCitiesBatch } from './PlacesService';
 
 export interface CityResult {
   id: number;
@@ -46,7 +48,7 @@ export const fetchOSRMRoute = async (
 ): Promise<[number, number][]> => {
   const url = `https://router.project-osrm.org/route/v1/driving/${start[1]},${start[0]};${end[1]},${end[0]}?overview=full&geometries=geojson`;
   
-  const response = await fetch(url);
+  const response = await fetchWithResilience(url);
   if (!response.ok) {
     throw new Error(`OSRM API error: ${response.statusText}`);
   }
@@ -97,137 +99,6 @@ export const sampleCoordinatesAlongRoute = (
   return sampled;
 };
 
-// Overpass API fallback endpoints
-const OVERPASS_ENDPOINTS = [
-  'https://overpass-api.de/api/interpreter',
-  'https://lz4.overpass-api.de/api/interpreter',
-  'https://z.overpass-api.de/api/interpreter',
-  'https://overpass.kumi.systems/api/interpreter'
-];
-
-// Simple in-memory cache for nearby cities
-const nearbyCitiesCache = new Map<string, CityResult[]>();
-
-// Helper to execute Overpass queries with fallback endpoint support
-const executeOverpassQuery = async (query: string): Promise<any> => {
-  let lastError: any = null;
-  for (const endpoint of OVERPASS_ENDPOINTS) {
-    try {
-      const response = await fetch(`${endpoint}?data=${encodeURIComponent(query)}`);
-      if (response.status === 429) {
-        console.warn(`Overpass endpoint ${endpoint} rate limited (429). Trying fallback...`);
-        continue;
-      }
-      if (!response.ok) {
-        throw new Error(`HTTP error ${response.status}: ${response.statusText}`);
-      }
-      return await response.json();
-    } catch (err) {
-      console.warn(`Failed to query Overpass endpoint ${endpoint}:`, err);
-      lastError = err;
-    }
-  }
-  throw lastError || new Error('All Overpass API endpoints failed');
-};
-
-// Fetch cities, towns, and villages for multiple coordinates in a single batched request (with caching and fallbacks)
-export const fetchNearbyCitiesBatch = async (
-  points: { lat: number; lon: number }[],
-  radiusMeters: number
-): Promise<CityResult[][]> => {
-  if (points.length === 0) return [];
-
-  const resultsPerPoint: (CityResult[] | null)[] = new Array(points.length).fill(null);
-  const cacheKeys = points.map(p => `${p.lat.toFixed(3)},${p.lon.toFixed(3)},${radiusMeters}`);
-
-  const pointsToQuery: { index: number; lat: number; lon: number }[] = [];
-
-  for (let i = 0; i < points.length; i++) {
-    const key = cacheKeys[i];
-    if (nearbyCitiesCache.has(key)) {
-      resultsPerPoint[i] = nearbyCitiesCache.get(key)!;
-    } else {
-      pointsToQuery.push({ index: i, lat: points[i].lat, lon: points[i].lon });
-    }
-  }
-
-  // If all points are cached, return them directly
-  if (pointsToQuery.length === 0) {
-    return resultsPerPoint as CityResult[][];
-  }
-
-  // Build the Union query for all points to query in a single HTTP request
-  const aroundClauses = pointsToQuery.map(p => `
-    node["place"="city"](around:${radiusMeters},${p.lat},${p.lon});
-    node["place"="town"](around:${radiusMeters},${p.lat},${p.lon});
-    node["place"="village"](around:${radiusMeters},${p.lat},${p.lon});
-  `).join('\n');
-
-  const query = `
-    [out:json][timeout:25];
-    (
-      ${aroundClauses}
-    );
-    out body;
-  `;
-
-  try {
-    const data = await executeOverpassQuery(query);
-    const elements = data.elements || [];
-
-    const allCities: CityResult[] = elements.map((el: any) => {
-      let type: 'city' | 'town' | 'village' | 'other' = 'other';
-      if (el.tags?.place === 'city') type = 'city';
-      else if (el.tags?.place === 'town') type = 'town';
-      else if (el.tags?.place === 'village') type = 'village';
-
-      return {
-        id: el.id,
-        name: el.tags?.name || el.tags?.name_de || 'Unbenannter Ort',
-        lat: el.lat,
-        lon: el.lon,
-        type,
-      };
-    });
-
-    // Map the results back to each target point based on distance
-    for (const pq of pointsToQuery) {
-      const matched = allCities.filter(city => 
-        getHaversineDistance(pq.lat, pq.lon, city.lat, city.lon) <= radiusMeters
-      );
-
-      // Deduplicate results for this point (since union queries can return unique but also overlapping nodes if they span close areas)
-      const uniqueMatchedMap = new Map<number, CityResult>();
-      for (const item of matched) {
-        uniqueMatchedMap.set(item.id, item);
-      }
-      const uniqueMatched = Array.from(uniqueMatchedMap.values());
-
-      const key = cacheKeys[pq.index];
-      nearbyCitiesCache.set(key, uniqueMatched);
-      resultsPerPoint[pq.index] = uniqueMatched;
-    }
-  } catch (error) {
-    console.error('Failed to fetch nearby cities batch from Overpass API:', error);
-    // Fill in empty arrays for failed query points
-    for (const pq of pointsToQuery) {
-      resultsPerPoint[pq.index] = [];
-    }
-  }
-
-  return resultsPerPoint as CityResult[][];
-};
-
-// Fetch cities, towns, and villages near a specific coordinate using the Overpass API (with caching and fallbacks)
-export const fetchNearbyCities = async (
-  lat: number,
-  lon: number,
-  radiusMeters: number
-): Promise<CityResult[]> => {
-  const [results] = await fetchNearbyCitiesBatch([{ lat, lon }], radiusMeters);
-  return results || [];
-};
-
 /**
  * Finds logical overnight stops along a geometry path.
  */
@@ -263,8 +134,8 @@ export const findLogicalStopsFromGeometry = async (
     targetPoints.push({ lat: closestRoutePoint.lat, lon: closestRoutePoint.lon, targetDist });
   }
 
-  // Optimize: Query all coordinates in a single batched Overpass request!
-  const citiesPerStop = await fetchNearbyCitiesBatch(
+  // Query all coordinates in a single batched offline request!
+  const citiesPerStop = await getNearbyCitiesBatch(
     targetPoints.map(p => ({ lat: p.lat, lon: p.lon })),
     maxDeviationMeters
   );

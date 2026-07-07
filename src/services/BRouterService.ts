@@ -1,3 +1,5 @@
+import { fetchWithResilience } from './net';
+
 export interface RouteStats {
   distance: number; // in meters
   elevationGain: number; // in meters
@@ -73,6 +75,9 @@ const WAY_TYPE_COLORS: Record<string, string> = {
   'Wald- & Feldweg': '#d35400', // Pumpkin Orange
   'Sonstiges': '#95a5a6' // Gray
 };
+
+// Global memory cache for calculated route segments
+const routeCache = new Map<string, RouteData>();
 
 
 
@@ -229,16 +234,21 @@ const parseRouteData = (geojson: any): RouteData => {
 };
 
 // BRouter endpoints with fallback support
-const BROUTER_ENDPOINTS = [
+export const BROUTER_ENDPOINTS = [
   'https://brouter.de'
 ];
 
 // Calculate a specific route segment using a custom profile ID on a specific endpoint
-const calculateRouteSegment = async (
+export const calculateRouteWithProfile = async (
   coordinates: Array<[number, number]>,
   profileId: string,
   endpoint: string
 ): Promise<RouteData> => {
+  const cacheKey = `${profileId}:${coordinates.map(([lat, lon]) => `${lat.toFixed(6)},${lon.toFixed(6)}`).join('|')}`;
+  if (routeCache.has(cacheKey)) {
+    return routeCache.get(cacheKey)!;
+  }
+
   const lonlats = coordinates.map(([lat, lon]) => `${lon.toFixed(6)},${lat.toFixed(6)}`).join('|');
   const routeParams = {
     lonlats,
@@ -247,17 +257,19 @@ const calculateRouteSegment = async (
   };
   const routeUrl = `${endpoint}/brouter?${new URLSearchParams(routeParams).toString()}`;
   
-  const routeResponse = await fetch(routeUrl);
+  const routeResponse = await fetchWithResilience(routeUrl);
   if (!routeResponse.ok) {
     throw new Error(`Route calculation failed on ${endpoint}: ${routeResponse.statusText}`);
   }
 
   const geojson = await routeResponse.json();
-  return parseRouteData(geojson);
+  const routeData = parseRouteData(geojson);
+  routeCache.set(cacheKey, routeData);
+  return routeData;
 };
 
 // Custom profile generator and uploader on a specific endpoint
-const uploadCustomProfile = async (prefs: RoutePreferences, endpoint: string): Promise<string> => {
+export const uploadCustomProfile = async (prefs: RoutePreferences, endpoint: string): Promise<string> => {
   const baseProfileName = (prefs.profile === 'gravel' || prefs.profile === 'mtb') ? 'gravel' : 'trekking';
   const profileResponse = await fetch(`/profiles/${baseProfileName}.brf`);
   if (!profileResponse.ok) {
@@ -407,7 +419,7 @@ assign costfactor =
   profileContent += customWayLogic;
 
   const uploadUrl = `${endpoint}/brouter/profile`;
-  const uploadResponse = await fetch(uploadUrl, {
+  const uploadResponse = await fetchWithResilience(uploadUrl, {
     method: 'POST',
     headers: {
       'Content-Type': 'text/plain; charset=utf-8'
@@ -440,7 +452,7 @@ export const calculateRoute = async (
     try {
       // Upload custom profile and calculate route on the same active endpoint
       const profileId = await uploadCustomProfile(prefs, endpoint);
-      return await calculateRouteSegment(coordinates, profileId, endpoint);
+      return await calculateRouteWithProfile(coordinates, profileId, endpoint);
     } catch (error) {
       console.warn(`BRouter calculation failed on ${endpoint}:`, error);
       lastError = error;
