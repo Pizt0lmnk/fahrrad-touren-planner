@@ -1,4 +1,6 @@
 import { fetchWithResilience } from './net';
+import gravelProfile from '../../public/profiles/gravel.brf?raw';
+import trekkingProfile from '../../public/profiles/trekking.brf?raw';
 
 export interface RouteStats {
   distance: number; // in meters
@@ -271,11 +273,7 @@ export const calculateRouteWithProfile = async (
 // Custom profile generator and uploader on a specific endpoint
 export const uploadCustomProfile = async (prefs: RoutePreferences, endpoint: string): Promise<string> => {
   const baseProfileName = (prefs.profile === 'gravel' || prefs.profile === 'mtb') ? 'gravel' : 'trekking';
-  const profileResponse = await fetch(`/profiles/${baseProfileName}.brf`);
-  if (!profileResponse.ok) {
-    throw new Error(`Failed to fetch base profile ${baseProfileName}: ${profileResponse.statusText}`);
-  }
-  let profileContent = await profileResponse.text();
+  let profileContent = baseProfileName === 'gravel' ? gravelProfile : trekkingProfile;
 
   const globalSwitches = [
     `assign avoid_surface_asphalt = ${!prefs.allowedSurfaces.asphalt ? 'true' : 'false'}`,

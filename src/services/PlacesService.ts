@@ -1,5 +1,6 @@
 import type { CityResult } from './StopFinderService';
 import { getHaversineDistance } from './StopFinderService';
+import rawPlaces from '../../public/data/places.json';
 
 const CELL_SIZE = 0.25; // 0.25 degree cells (~28km lat, ~18km lon)
 
@@ -17,13 +18,7 @@ const getGridKey = (lat: number, lon: number): string => {
  */
 export const loadPlaces = (): Promise<CityResult[]> => {
   if (!placesPromise) {
-    placesPromise = fetch('/data/places.json')
-      .then(res => {
-        if (!res.ok) {
-          throw new Error(`Failed to fetch places.json: ${res.statusText}`);
-        }
-        return res.json();
-      })
+    placesPromise = Promise.resolve(rawPlaces as CityResult[])
       .then((places: CityResult[]) => {
         for (const place of places) {
           const key = getGridKey(place.lat, place.lon);
